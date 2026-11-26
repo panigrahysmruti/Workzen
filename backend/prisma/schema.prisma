@@ -1,0 +1,286 @@
+// Prisma Schema for AI Personal Workspace
+// Database: PostgreSQL
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+enum IntegrationProvider {
+  GITHUB
+  GOOGLE_DRIVE
+  SLACK
+}
+
+enum IntegrationStatus {
+  CONNECTED
+  DISCONNECTED
+  ERROR
+  REVOKED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+  TOOL
+}
+
+enum ExecutionStatus {
+  PENDING
+  RUNNING
+  AWAITING_APPROVAL
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum WorkflowStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+model User {
+  id               String            @id @default(uuid())
+  email            String            @unique
+  passwordHash     String
+  name             String
+  avatarUrl        String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  ownedWorkspaces  Workspace[]       @relation("WorkspaceOwner")
+  memberships      WorkspaceMember[]
+  conversations    Conversation[]
+  workflows        Workflow[]
+  toolExecutions   ToolExecution[]   @relation("ApprovedByUser")
+  auditLogs        AuditLog[]
+
+  @@index([email])
+}
+
+model Workspace {
+  id              String            @id @default(uuid())
+  name            String
+  slug            String            @unique
+  ownerId         String
+  owner           User              @relation("WorkspaceOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  members         WorkspaceMember[]
+  integrations    Integration[]
+  conversations   Conversation[]
+  toolExecutions  ToolExecution[]
+  workflows       Workflow[]
+  scheduledTasks  ScheduledTask[]
+  permissions     Permission[]
+  auditLogs       AuditLog[]
+
+  @@index([ownerId])
+  @@index([slug])
+}
+
+model WorkspaceMember {
+  id          String     @id @default(uuid())
+  workspaceId String
+  userId      String
+  role        Role       @default(MEMBER)
+  createdAt   DateTime   @default(now())
+
+  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([workspaceId])
+  @@index([userId])
+}
+
+model Integration {
+  id                   String              @id @default(uuid())
+  workspaceId          String
+  provider             IntegrationProvider
+  status               IntegrationStatus   @default(DISCONNECTED)
+  encryptedCredentials String              // Encrypted JSON containing access_token, refresh_token, etc.
+  scopes               String[]            @default([])
+  accountIdentifier    String?             // e.g. github username, slack team name/user
+  metadata             Json?               // Store non-sensitive metadata (avatar, org name)
+  expiresAt            DateTime?
+  lastConnectedAt      DateTime?
+  errorMessage         String?
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+
+  workspace            Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, provider])
+  @@index([workspaceId])
+  @@index([provider])
+}
+
+model Conversation {
+  id          String          @id @default(uuid())
+  workspaceId String
+  userId      String
+  title       String          @default("New Conversation")
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  workspace   Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages    Message[]
+  executions  ToolExecution[]
+
+  @@index([workspaceId])
+  @@index([userId])
+  @@index([createdAt])
+}
+
+model Message {
+  id              String          @id @default(uuid())
+  conversationId  String
+  role            MessageRole
+  content         String
+  toolCalls       Json?           // Structured tool calls initiated by model
+  toolResults     Json?           // Tool execution results returned to model
+  metadata        Json?           // Extra token counts, model name, etc.
+  createdAt       DateTime        @default(now())
+
+  conversation    Conversation    @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  toolExecutions  ToolExecution[]
+
+  @@index([conversationId])
+  @@index([createdAt])
+}
+
+model ToolExecution {
+  id               String          @id @default(uuid())
+  workspaceId      String
+  conversationId   String?
+  messageId        String?
+  serverName       String          // e.g. "github", "google-drive", "slack"
+  toolName         String          // e.g. "create_issue", "search_messages"
+  arguments        Json
+  result           Json?
+  status           ExecutionStatus @default(PENDING)
+  requiresApproval Boolean         @default(false)
+  approvedAt       DateTime?
+  approvedById     String?
+  durationMs       Int?
+  error            String?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  workspace        Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversation     Conversation?   @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message          Message?        @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  approvedBy       User?           @relation("ApprovedByUser", fields: [approvedById], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId])
+  @@index([conversationId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model Permission {
+  id          String     @id @default(uuid())
+  workspaceId String
+  role        Role
+  resource    String     // e.g. "github:write", "slack:message", "drive:read"
+  action      String     // "read", "write", "execute", "manage"
+  allowed     Boolean    @default(true)
+
+  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, role, resource, action])
+  @@index([workspaceId])
+}
+
+model Workflow {
+  id          String         @id @default(uuid())
+  workspaceId String
+  userId      String
+  name        String
+  description String?
+  triggerType String         @default("MANUAL") // MANUAL, CRON, EVENT
+  definition  Json           // JSON-based pipeline steps definition
+  isActive    Boolean        @default(true)
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  workspace   Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  runs        WorkflowRun[]
+  tasks       ScheduledTask[]
+
+  @@index([workspaceId])
+  @@index([userId])
+}
+
+model WorkflowRun {
+  id          String         @id @default(uuid())
+  workflowId  String
+  status      WorkflowStatus @default(PENDING)
+  input       Json?
+  output      Json?
+  logs        Json?          // Array of step execution logs
+  startedAt   DateTime       @default(now())
+  completedAt DateTime?
+
+  workflow    Workflow       @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+  @@index([workflowId])
+  @@index([status])
+}
+
+model ScheduledTask {
+  id             String     @id @default(uuid())
+  workspaceId    String
+  workflowId     String
+  name           String
+  cronExpression String
+  lastRunAt      DateTime?
+  nextRunAt      DateTime?
+  isActive       Boolean    @default(true)
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  workspace      Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  workflow       Workflow   @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+  @@index([workflowId])
+}
+
+model AuditLog {
+  id          String     @id @default(uuid())
+  workspaceId String
+  userId      String?
+  action      String     // e.g. "AUTH_LOGIN", "INTEGRATION_CONNECTED", "TOOL_APPROVED"
+  entityType  String     // "INTEGRATION", "TOOL_EXECUTION", "WORKSPACE", etc.
+  entityId    String?
+  details     Json?
+  ipAddress   String?
+  createdAt   DateTime   @default(now())
+
+  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User?      @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId])
+  @@index([action])
+  @@index([createdAt])
+}
